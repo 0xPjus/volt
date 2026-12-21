@@ -1,0 +1,39 @@
+name: Release
+
+# Builds Volt and puts it on the Releases page, under the app's own version number.
+# Start it from the Actions tab, after raising the version.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the app
+        run: |
+          ./build.sh
+          version=$(plutil -extract CFBundleShortVersionString raw build/Volt.app/Contents/Info.plist)
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Pack the installer
+        run: |
+          pip3 install --break-system-packages --quiet dmgbuild
+          ./Scripts/make-dmg.sh
+          cat build/Volt.dmg.sha256
+      - name: Record where it was built
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: build/Volt.dmg
+      - name: Publish it
+        run: |
+          gh release create "v$VERSION" build/Volt.dmg build/Volt.dmg.sha256 \
+            --target "$GITHUB_SHA" --title "Volt $VERSION" --notes-file .github/release-notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}
