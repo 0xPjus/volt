@@ -19,18 +19,28 @@ enum MenuMetrics {
     static let toggleCenterX: CGFloat = 27
     static let toggleTextX: CGFloat = 48
     static let appIconSize: CGFloat = 16
+    /// Space above the menu's first row.
+    static let topPadding: CGFloat = 5
 
     static let titleFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
     static let itemFont = NSFont.systemFont(ofSize: 13)
+    static let noteFont = NSFont.systemFont(ofSize: 11)
+    /// Digits that all have the same width, so changing numbers don't wobble.
+    static let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
     static let infoFont = NSFont.systemFont(ofSize: 12)
     static let sectionFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
 
     /// White in dark mode, black in light mode, at `alpha`.
     static func overlay(_ alpha: CGFloat) -> NSColor {
+        overlay(dark: alpha, light: alpha)
+    }
+
+    /// White at `dark` in dark mode, black at `light` in light mode.
+    static func overlay(dark: CGFloat, light: CGFloat) -> NSColor {
         NSColor(name: nil) { appearance in
             appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                ? NSColor(white: 1, alpha: alpha)
-                : NSColor(white: 0, alpha: alpha)
+                ? NSColor(white: 1, alpha: dark)
+                : NSColor(white: 0, alpha: light)
         }
     }
 }
@@ -39,6 +49,11 @@ enum MenuMetrics {
 class MenuRowView: NSView {
     override var isFlipped: Bool { true }
     override var allowsVibrancy: Bool { true }
+
+    /// Not in the menu for now. Changing this also works while the menu is open.
+    var isLeftOut = false {
+        didSet { enclosingMenuItem?.isHidden = isLeftOut }
+    }
 
     init(height: CGFloat) {
         super.init(frame: NSRect(x: 0, y: 0, width: MenuMetrics.width, height: height))
@@ -62,11 +77,12 @@ class MenuRowView: NSView {
 /// "Battery            85%"
 final class HeaderRow: MenuRowView {
     private let title: String
-    private let value: String
+    var value = "" {
+        didSet { if value != oldValue { needsDisplay = true } }
+    }
 
-    init(title: String, value: String) {
+    init(_ title: String) {
         self.title = title
-        self.value = value
         super.init(height: MenuMetrics.headerHeight)
     }
 
@@ -82,7 +98,10 @@ final class HeaderRow: MenuRowView {
 
 /// A gray line of information, like "Power Source: Power Adapter".
 final class InfoRow: MenuRowView {
-    private let text: String
+    var text: String {
+        didSet { if text != oldValue { needsDisplay = true } }
+    }
+    var textX = MenuMetrics.inset
 
     init(_ text: String, height: CGFloat = MenuMetrics.infoLineHeight) {
         self.text = text
@@ -92,13 +111,18 @@ final class InfoRow: MenuRowView {
     required init?(coder: NSCoder) { fatalError("not used") }
 
     override func draw(_ dirtyRect: NSRect) {
-        drawText(text, font: MenuMetrics.infoFont, color: .secondaryLabelColor, x: MenuMetrics.inset, centerY: bounds.midY)
+        drawText(text, font: MenuMetrics.infoFont, color: .secondaryLabelColor, x: textX, centerY: bounds.midY)
     }
 }
 
-/// A section title, like "Energy Mode".
+/// A section title, like "Energy Mode", and optionally a note on the right.
 final class SectionHeaderRow: MenuRowView {
-    private let text: String
+    var text: String {
+        didSet { if text != oldValue { needsDisplay = true } }
+    }
+    var note = "" {
+        didSet { if note != oldValue { needsDisplay = true } }
+    }
 
     init(_ text: String) {
         self.text = text
@@ -109,6 +133,9 @@ final class SectionHeaderRow: MenuRowView {
 
     override func draw(_ dirtyRect: NSRect) {
         drawText(text, font: MenuMetrics.sectionFont, color: .secondaryLabelColor, x: MenuMetrics.inset, centerY: bounds.midY)
+        if !note.isEmpty {
+            drawText(note, font: MenuMetrics.noteFont, color: .tertiaryLabelColor, x: bounds.width - MenuMetrics.inset, centerY: bounds.midY, rightAligned: true)
+        }
     }
 }
 
@@ -164,7 +191,14 @@ class ActionRow: MenuRowView {
         needsDisplay = true
     }
 
+    /// In a window that moves when you drag its background, a click on a row stays a click.
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseUp(with event: NSEvent) {
+        // Outside a menu, letting go somewhere else takes the click back, like with any button.
+        if enclosingMenuItem == nil, !bounds.contains(convert(event.locationInWindow, from: nil)) { return }
         let menu = enclosingMenuItem?.menu
         menu?.cancelTracking()
         isHovered = false
@@ -192,6 +226,41 @@ class ActionRow: MenuRowView {
             check.draw(in: NSRect(x: bounds.width - MenuMetrics.inset - size.width, y: (bounds.height - size.height) / 2,
                                   width: size.width, height: size.height))
         }
+    }
+}
+
+/// "Power Flow     +18.4 W >": opens the power panel, and already says how much the battery gains
+/// or loses.
+final class PowerFlowRow: ActionRow {
+    /// Empty until the first measurement is in, a moment after the menu opens.
+    var value = "" {
+        didSet { if value != oldValue { needsDisplay = true } }
+    }
+    /// Called while the menu is still there.
+    var onClick: (@MainActor () -> Void)?
+
+    init(action: (@MainActor () -> Void)?) {
+        super.init("Power Flow", action: action)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func mouseUp(with event: NSEvent) {
+        onClick?()
+        super.mouseUp(with: event)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        var x = bounds.width - MenuMetrics.inset
+        if let arrow = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [.secondaryLabelColor]))) {
+            let size = arrow.size
+            arrow.draw(in: NSRect(x: x - size.width, y: (bounds.height - size.height) / 2, width: size.width, height: size.height))
+            x -= size.width + 6
+        }
+        drawText(value, font: MenuMetrics.numberFont, color: .secondaryLabelColor, x: x, centerY: bounds.midY, rightAligned: true)
     }
 }
 

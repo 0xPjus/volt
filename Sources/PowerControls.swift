@@ -36,6 +36,23 @@ enum PowerControls {
         return nil
     }
 
+    /// What's in that file, for when the limit looks wrong.
+    static func chargingPreferences() -> [String] {
+        let url = URL(fileURLWithPath: "/Library/Preferences/com.apple.powerd.charging.plist")
+        guard let data = try? Data(contentsOf: url) else { return ["the charging preferences can't be read"] }
+        guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            return ["the charging preferences look different"]
+        }
+        return plist.keys.sorted().filter { !$0.hasSuffix("UUID") }.map { key in
+            var value = plist[key] ?? ""
+            if let nested = value as? Data {
+                let archive = try? PropertyListSerialization.propertyList(from: nested, format: nil) as? [String: Any]
+                value = archive?["$objects"] ?? "\(nested.count) bytes"
+            }
+            return "\(key) = \(String(describing: value).split(whereSeparator: \.isWhitespace).joined(separator: " "))"
+        }
+    }
+
     // MARK: - Low Power Mode
 
     /// The process switching Low Power Mode, kept alive until it finishes.

@@ -22,8 +22,19 @@ struct VoltApp {
             return
         }
 
+        // Shows what the power sensors say, once a second.
+        if let index = arguments.firstIndex(of: "--power-log") {
+            Diagnostics.logPower(seconds: index + 1 < arguments.count ? Int(arguments[index + 1]) ?? 10 : 10)
+            return
+        }
+        // Runs with made-up numbers: charging, resting, draining or onBattery.
+        var demo: PowerDemo?
+        if let index = arguments.firstIndex(of: "--demo") {
+            demo = PowerDemo(name: index + 1 < arguments.count ? arguments[index + 1] : "") ?? PowerDemo(kind: .charging)
+        }
+
         let app = NSApplication.shared
-        let delegate = AppDelegate()
+        let delegate = AppDelegate(demo: demo)
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
         withExtendedLifetime(delegate) {

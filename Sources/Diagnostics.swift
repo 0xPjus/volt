@@ -2,8 +2,9 @@ import AppKit
 import IOKit
 import IOKit.ps
 
-/// Two command line modes:
+/// Command line modes:
 ///   Volt --dump-state                what Volt reads from macOS, for bug reports
+///   Volt --power-log <seconds>       what the power sensors say, once a second
 ///   Volt --render-previews <folder>  the pictures in the README, with made-up battery levels
 @MainActor
 enum Diagnostics {
@@ -20,6 +21,7 @@ enum Diagnostics {
         lines.append("Volt shows: hasBattery=\(status.hasBattery) percent=\(status.percent) state=\(status.state.rawValue) fullyCharged=\(status.isFullyCharged) lowPowerMode=\(status.lowPowerMode)")
         lines.append("minutesToEmpty=\(text(status.minutesToEmpty)) minutesToFull=\(text(status.minutesToFull)) adapterWatts=\(text(status.adapterWatts))")
         lines.append("charge limit: \(limit)%")
+        lines += PowerControls.chargingPreferences().map { "  " + $0 }
         lines.append("icon: glyph=\(style.glyph.rawValue) level=\(style.level) systemArtwork=\(BatteryIcon.usesAppleArtwork)")
         lines.append("menu lines: \(BatteryMenu.infoLines(for: status, limit: limit))")
         if let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
@@ -30,7 +32,70 @@ enum Diagnostics {
             lines.append("== what macOS says about the battery")
             lines += format(battery)
         }
+        lines += powerState(raw)
         print(lines.joined(separator: "\n"))
+    }
+
+    private static func powerState(_ status: PowerStatus) -> [String] {
+        let sensors = PowerSensors()
+        let reading = sensors.read(status)
+        var lines = ["reduce motion: \(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)", "== power sensors"]
+        lines += sensors.sensorReport().map { "  " + $0 }
+        lines.append("reading: \(text(reading))")
+        lines.append("fits together as: \(PowerFlow(reading).map { text($0) } ?? "nothing")")
+        lines.append("battery record: \(sensors.details)")
+        lines.append("full battery: \(sensors.details.capacity.map { String(format: "%.1f Wh", $0) } ?? "unknown")")
+        lines.append("maximum capacity: \(text(BatteryHealth.maximumCapacity()))% in System Settings, \(text(sensors.details.healthPercent))% from the capacities")
+        // Only the names, to see where macOS keeps things. No values, so no serial numbers.
+        if let properties = PowerSensors.batteryProperties() {
+            lines.append("battery record has: \(properties.keys.sorted().joined(separator: ", "))")
+            for key in ["BatteryData", "PowerTelemetryData", "AdapterDetails"] {
+                guard let nested = properties[key] as? [String: Any] else { continue }
+                lines.append("  \(key) has: \(nested.keys.sorted().joined(separator: ", "))")
+            }
+        }
+        return lines
+    }
+
+    // MARK: - Power log
+
+    /// Prints a line a second: what macOS and each sensor say, and what the panel makes of it. Then
+    /// the apps that used the most in that time.
+    static func logPower(seconds: Int) {
+        let sensors = PowerSensors()
+        let scanner = ProcessScanner()
+        var tracker = FlowTracker()
+        var changes = CableWatch()
+        let before = scanner.read()
+        for second in 1...max(1, seconds) {
+            let status = PowerStatus.read()
+            var reading = sensors.read(status)
+            let now = ProcessInfo.processInfo.systemUptime
+            changes.note(pluggedIn: reading.pluggedIn, at: now)
+            reading.isChanging = changes.isChanging(at: now)
+            tracker.startsAt = FlowTracker.restingWatts(capacity: sensors.details.capacity)
+            tracker.add(reading)
+            let shown = tracker.shown.map { text($0) } ?? "nothing"
+            print("\(second)s  \(status.state.rawValue) \(status.percent)% \(text(status.adapterWatts)) W adapter\(reading.isChanging ? ", changing" : "")  \(sensors.sensorLine())  ->  \(tracker.kind?.rawValue ?? "?"): \(shown)")
+            fflush(stdout)
+            Thread.sleep(forTimeInterval: 1)
+        }
+        let after = scanner.read()
+        print("apps, \(after.processes.count) processes readable:")
+        let watts = AppEnergy.watts(from: before, to: after)
+        let load = AppEnergy.load(from: before, to: after)
+        for (owner, amount) in (watts.isEmpty ? load : watts).sorted(by: { $0.value > $1.value }).prefix(12) {
+            print("  \(watts.isEmpty ? "no energy counters" : PowerWords.smallWatts(amount))  \(Int((load[owner] ?? 0) * 100))% of a core  \((owner as NSString).lastPathComponent)")
+        }
+    }
+
+    private static func text(_ reading: PowerReading) -> String {
+        func watts(_ value: Double?) -> String { value.map { String(format: "%.2f", $0) } ?? "-" }
+        return "\(reading.pluggedIn ? "plugged in" : "on battery") charger=\(watts(reading.charger)) battery=\(watts(reading.battery)) mac=\(watts(reading.mac))"
+    }
+
+    private static func text(_ flow: PowerFlow) -> String {
+        String(format: "charger %.1f W, battery %+.1f W, Mac %.1f W", flow.charger, flow.battery, flow.mac)
     }
 
     // MARK: - README pictures
@@ -76,16 +141,35 @@ enum Diagnostics {
         }
         BatteryIcon.prefersOwnShapes = false
 
-        let menus: [(String, PowerStatus, Int, Bool)] = [
-            ("charging", sample(.charging, 62, minutesToFull: 48), 100, false),
-            ("plugged", sample(.pluggedIn, 80), 80, false),
-            ("options", sample(.pluggedIn, 80), 80, true),
+        let menus: [(String, PowerStatus, Int, Double, Bool)] = [
+            ("charging", sample(.charging, 62, minutesToFull: 48), 100, 18.4, false),
+            ("plugged", sample(.pluggedIn, 80), 80, 0, false),
+            ("options", sample(.pluggedIn, 80), 80, 0, true),
         ]
-        for (name, status, limit, options) in menus {
-            drawMenu(status, limit: limit, options: options, appearance: .darkAqua, to: folder.appendingPathComponent("menu-\(name)-dark.png"))
-            drawMenu(status, limit: limit, options: options, appearance: .aqua, to: folder.appendingPathComponent("menu-\(name)-light.png"))
+        for (name, status, limit, watts, options) in menus {
+            for (look, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", NSAppearance.Name.aqua)] {
+                drawMenu(status, limit: limit, watts: watts, options: options, appearance: appearance, to: folder.appendingPathComponent("menu-\(name)-\(look).png"))
+            }
+        }
+        for kind in FlowKind.allCases {
+            guard let demo = PowerDemo(name: kind.rawValue) else { continue }
+            for (name, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", NSAppearance.Name.aqua)] {
+                drawPower(demo.snapshot, appearance: appearance, to: folder.appendingPathComponent("power-\(kind.rawValue)-\(name).png"))
+            }
         }
         print("previews written to \(folder.path)")
+    }
+
+    private static func drawPower(_ snapshot: PowerSnapshot, appearance name: NSAppearance.Name, to url: URL) {
+        // With an arrow, like on screen.
+        let view = PowerView(place: .panel, movesDots: false, actions: PowerView.Actions(goBack: {}))
+        view.show(snapshot)
+        let container = MenuBackground(frame: view.frame)
+        container.appearance = NSAppearance(named: name)
+        container.addSubview(view)
+        guard let bitmap = bitmap(size: container.bounds.size, scale: 4) else { return }
+        container.cacheDisplay(in: container.bounds, to: bitmap)
+        write(bitmap, to: url)
     }
 
     private static func drawIcon(_ status: PowerStatus, appearance name: NSAppearance.Name, to url: URL) {
@@ -101,9 +185,13 @@ enum Diagnostics {
         write(bitmap, to: url)
     }
 
-    private static func drawMenu(_ status: PowerStatus, limit: Int, options: Bool, appearance name: NSAppearance.Name, to url: URL) {
+    private static func drawMenu(_ status: PowerStatus, limit: Int, watts: Double, options: Bool, appearance name: NSAppearance.Name, to url: URL) {
         let extras = options ? BatteryMenu.Extras(showPercentage: false, openAtLogin: true) : nil
-        let rows = BatteryMenu.rows(status: status, limit: limit, apps: [], extras: extras, actions: BatteryMenu.Actions())
+        let actions = BatteryMenu.Actions()
+        let battery = BatteryStatusRows(actions: actions)
+        battery.show(status, limit: limit)
+        battery.power.value = PowerWords.change(watts)
+        let rows = BatteryMenu.rows(top: battery, lowPower: status.lowPowerMode, apps: [], extras: extras, actions: actions).filter { !$0.isLeftOut }
         let top: CGFloat = 6
         let bottom: CGFloat = 6.5
         let height = rows.reduce(top + bottom) { $0 + $1.frame.height }
@@ -115,7 +203,7 @@ enum Diagnostics {
             container.addSubview(row)
             y += row.frame.height
         }
-        guard let bitmap = bitmap(size: container.bounds.size, scale: 3) else { return }
+        guard let bitmap = bitmap(size: container.bounds.size, scale: 4) else { return }
         container.cacheDisplay(in: container.bounds, to: bitmap)
         write(bitmap, to: url)
     }

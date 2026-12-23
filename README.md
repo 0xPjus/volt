@@ -28,9 +28,16 @@ About the vibecoding: I come up with the ideas, try things out and say what shou
 
 <p align="center">On battery it turns red at 20%. In Low Power Mode it's yellow. The rest of the icon matches your menu bar, dark or light.</p>
 
-<p align="center"><img src="docs/time.webp" width="100%" alt="48 minutes to full. Volt's menu next to a giant 48: battery at 62%, power adapter, 48 min until fully charged, Low Power, no apps using significant energy, Battery Settings."></p>
+<p align="center"><img src="docs/time.webp" width="100%" alt="48 minutes to full. Volt's menu next to a giant 48: battery at 62%, power adapter, 48 min until fully charged, Power Flow at plus 18.4 watts, Low Power, no apps using significant energy, Battery Settings."></p>
 
 <p align="center"><b>Click it</b> and you see what powers your Mac, the time until it's full, your charge limit, Low Power, and the apps that use a lot of energy.</p>
+
+<p align="center">
+<img src="docs/power.webp" width="49%" alt="Watts in. Watts out. Volt's Power Flow while charging: 27.4 watts come in from the charger, 18.4 go into the battery and 9 into the Mac.">
+<img src="docs/draining.webp" width="49%" alt="Small charger. Big game. Power Flow says Draining: the charger gives 12.9 watts, the Mac uses 17.1, and the battery adds the missing 4.2.">
+</p>
+
+<p align="center"><b>Open Power Flow</b> from the menu and watch it live: what the charger gives, what your Mac uses, and what the battery gains. If your charger is too small for what you're doing, you see the battery helping out. Battery health, cycles and the apps that use the most power are in there too.</p>
 
 <p align="center">
 <img src="docs/limit.webp" width="49%" alt="Stopped at 80%. On purpose. Volt's menu says the battery is charged to its 80% limit and offers Charge to Full.">
@@ -54,6 +61,7 @@ About the vibecoding: I come up with the ideas, try things out and say what shou
 
 - Switching Low Power on or off asks for your password, because macOS protects that setting. Volt runs Apple's own `pmset` tool for it and never sees the password.
 - The list of apps using a lot of energy is Volt's own estimate, from how busy each app keeps the processor. Apple's list isn't open to other apps.
+- Power Flow reads the power sensors inside your Mac. The watts per app only count the processor, because that's all macOS measures for each app.
 - Only the built-in battery menu can charge past your limit once. Volt's Charge to Full takes you to Battery Settings instead.
 - To remove Volt, right-click it, choose Quit Volt and move it from Applications to the Trash.
 

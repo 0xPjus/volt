@@ -1,5 +1,7 @@
 A battery icon that shows if your Mac is really charging: a bolt while the battery fills up, and a plug while your Mac runs on the charger and the battery rests.
 
+**New: Power Flow.** Open it from the menu and watch live what the charger gives, what your Mac uses, and what the battery gains or loses.
+
 **Install**
 
 1. Download **Volt.dmg** below, open it and drag Volt into Applications.
