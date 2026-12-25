@@ -1,5 +1,6 @@
 import AppKit
 import IOKit.ps
+import os
 
 /// What the battery is doing, as far as the menu bar icon is concerned.
 enum ChargeState: String {
@@ -67,14 +68,13 @@ struct PowerStatus: Equatable {
         return status
     }
 
-    /// At the charge limit macOS considers charging done ("Charged to 85% Limit"), even while the
-    /// battery itself can still report charging. Volt follows macOS there, so the icon shows
-    /// the plug.
-    func applyingChargeLimit(_ limit: Int) -> PowerStatus {
-        guard hasBattery, state == .charging, limit < 100, percent >= limit else { return self }
+    /// The same, with the battery's gauge deciding whether it's charging instead of macOS's flag. See
+    /// `ChargeWatch`.
+    func settled(isCharging: Bool) -> PowerStatus {
+        guard hasBattery, state != .onBattery else { return self }
         var status = self
-        status.state = .pluggedIn
-        status.minutesToFull = nil
+        status.state = isCharging ? .charging : .pluggedIn
+        if !isCharging { status.minutesToFull = nil }
         return status
     }
 
@@ -101,9 +101,21 @@ struct PowerStatus: Equatable {
 @MainActor
 final class PowerMonitor: NSObject {
     private(set) var status = PowerStatus.read()
+    private var limit = 100
     var onChange: (@MainActor (PowerStatus) -> Void)?
     private var runLoopSource: CFRunLoopSource?
     private var timer: Timer?
+
+    private var watch = ChargeWatch()
+    /// The battery's gauge gets asked in the background. If an answer ever takes long, the icon goes
+    /// by macOS's flag and the menu bar keeps working.
+    private let queue = DispatchQueue(label: "Volt.icon", qos: .utility)
+    private let sensors = PowerSensors()
+    private var isLooking = false
+    private var lastLook: TimeInterval?
+    private var lastWatts: Double?
+    private var quickTimer: Timer?
+    private var quickUntil: TimeInterval = 0
 
     func start() {
         // IOKit calls this on every power source change: adapter plugged in or out,
@@ -135,14 +147,93 @@ final class PowerMonitor: NSObject {
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
 
+        quickUntil = ProcessInfo.processInfo.systemUptime + 30
         refresh(force: true)
     }
 
     func refresh(force: Bool = false) {
-        let latest = PowerStatus.read().applyingChargeLimit(PowerControls.chargeLimit(maxAge: 0))
-        guard force || latest != status else { return }
+        show(PowerStatus.read(), force: force)
+        look()
+    }
+
+    /// One line for each time the icon changes, so a wrong one can still be explained later:
+    /// log show --last 1d --predicate 'subsystem == "Volt"'
+    private static let log = Logger(subsystem: "Volt", category: "icon")
+
+    private func show(_ latest: PowerStatus, force: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let flagged = latest.state
+        var latest = latest
+        if latest.state == .onBattery {
+            watch.unplug()
+        } else {
+            // It takes a charger a few seconds to get going, and macOS up to a minute to notice.
+            if status.state == .onBattery { quickUntil = now + 90 }
+            if let isCharging = watch.isCharging, let lastLook, now - lastLook < 75 {
+                latest = latest.settled(isCharging: isCharging)
+            }
+        }
+        let limit = PowerControls.chargeLimit(maxAge: 0)
+        let isNew = force || latest != status || limit != self.limit
+        if force || latest.state != status.state {
+            let gauge = lastWatts.map { PowerWords.change($0) } ?? "not read yet"
+            let line = "\(latest.state.rawValue) at \(latest.percent)%, limit \(limit)%. macOS says \(flagged.rawValue), battery \(gauge)"
+            Self.log.notice("\(line, privacy: .public)")
+        }
         status = latest
-        onChange?(latest)
+        self.limit = limit
+        setPace(now)
+        if isNew { onChange?(latest) }
+    }
+
+    /// Asks the battery's gauge.
+    private func look() {
+        guard !isLooking, status.hasBattery, status.state != .onBattery else { return }
+        isLooking = true
+        let sensors = self.sensors
+        queue.async { [weak self] in
+            let status = PowerStatus.read()
+            let reading = sensors.read(status)
+            let details = sensors.details
+            onMain {
+                self?.isLooking = false
+                self?.add(reading, details, isFlagged: status.state == .charging)
+            }
+        }
+    }
+
+    /// Takes in what the gauge says. While the power numbers are on screen they pass on theirs too, so
+    /// the icon, the menu and the numbers all go by the same readings.
+    func add(_ reading: PowerReading, _ details: BatteryDetails, isFlagged: Bool) {
+        // The cable may have gone out in the meantime.
+        let latest = PowerStatus.read()
+        if reading.pluggedIn, latest.state != .onBattery {
+            let now = ProcessInfo.processInfo.systemUptime
+            lastLook = now
+            lastWatts = reading.battery ?? PowerFlow(reading)?.battery
+            watch.startsAt = FlowTracker.restingWatts(capacity: details.capacity)
+            watch.note(flag: isFlagged, watts: lastWatts, at: now)
+        }
+        show(latest)
+    }
+
+    /// Looks every 2 seconds right after plugging in and while the gauge says something new.
+    /// Otherwise every 30 seconds is plenty.
+    private func setPace(_ now: TimeInterval) {
+        guard status.state != .onBattery, watch.isUnsure || now < quickUntil else {
+            quickTimer?.invalidate()
+            quickTimer = nil
+            return
+        }
+        guard quickTimer == nil else { return }
+        let timer = Timer(timeInterval: 2, target: self, selector: #selector(quickTick(_:)), userInfo: nil, repeats: true)
+        timer.tolerance = 0.3
+        RunLoop.main.add(timer, forMode: .common)
+        quickTimer = timer
+    }
+
+    @objc private func quickTick(_ timer: Timer) {
+        look()
     }
 
     @objc private func tick(_ timer: Timer) {

@@ -13,12 +13,14 @@ enum Diagnostics {
     static func dumpState() {
         let raw = PowerStatus.read()
         let limit = PowerControls.chargeLimit(maxAge: 0)
-        let status = raw.applyingChargeLimit(limit)
+        let sensors = PowerSensors()
+        var watch = ChargeWatch()
+        let status = settled(raw, by: &watch, sensors.read(raw), sensors.details, at: 0)
         let style = BatteryIcon.makeStyle(for: status)
         var lines: [String] = []
         lines.append("Volt \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") on macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
-        lines.append("battery reports: state=\(raw.state.rawValue)")
-        lines.append("Volt shows: hasBattery=\(status.hasBattery) percent=\(status.percent) state=\(status.state.rawValue) fullyCharged=\(status.isFullyCharged) lowPowerMode=\(status.lowPowerMode)")
+        lines.append("macOS says: state=\(raw.state.rawValue)")
+        lines.append("Volt shows at first look: hasBattery=\(status.hasBattery) percent=\(status.percent) state=\(status.state.rawValue) fullyCharged=\(status.isFullyCharged) lowPowerMode=\(status.lowPowerMode)")
         lines.append("minutesToEmpty=\(text(status.minutesToEmpty)) minutesToFull=\(text(status.minutesToFull)) adapterWatts=\(text(status.adapterWatts))")
         lines.append("charge limit: \(limit)%")
         lines += PowerControls.chargingPreferences().map { "  " + $0 }
@@ -32,12 +34,22 @@ enum Diagnostics {
             lines.append("== what macOS says about the battery")
             lines += format(battery)
         }
-        lines += powerState(raw)
+        lines += powerState(raw, sensors)
         print(lines.joined(separator: "\n"))
     }
 
-    private static func powerState(_ status: PowerStatus) -> [String] {
-        let sensors = PowerSensors()
+    /// What the icon makes of a reading.
+    private static func settled(_ status: PowerStatus, by watch: inout ChargeWatch, _ reading: PowerReading, _ details: BatteryDetails, at time: Double) -> PowerStatus {
+        guard status.state != .onBattery else {
+            watch.unplug()
+            return status
+        }
+        watch.startsAt = FlowTracker.restingWatts(capacity: details.capacity)
+        watch.note(flag: status.state == .charging, watts: reading.battery ?? PowerFlow(reading)?.battery, at: time)
+        return watch.isCharging.map { status.settled(isCharging: $0) } ?? status
+    }
+
+    private static func powerState(_ status: PowerStatus, _ sensors: PowerSensors) -> [String] {
         let reading = sensors.read(status)
         var lines = ["reduce motion: \(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)", "== power sensors"]
         lines += sensors.sensorReport().map { "  " + $0 }
@@ -66,6 +78,7 @@ enum Diagnostics {
         let scanner = ProcessScanner()
         var tracker = FlowTracker()
         var changes = CableWatch()
+        var watch = ChargeWatch()
         let before = scanner.read()
         for second in 1...max(1, seconds) {
             let status = PowerStatus.read()
@@ -76,7 +89,8 @@ enum Diagnostics {
             tracker.startsAt = FlowTracker.restingWatts(capacity: sensors.details.capacity)
             tracker.add(reading)
             let shown = tracker.shown.map { text($0) } ?? "nothing"
-            print("\(second)s  \(status.state.rawValue) \(status.percent)% \(text(status.adapterWatts)) W adapter\(reading.isChanging ? ", changing" : "")  \(sensors.sensorLine())  ->  \(tracker.kind?.rawValue ?? "?"): \(shown)")
+            let glyph = BatteryIcon.makeStyle(for: settled(status, by: &watch, reading, sensors.details, at: now)).glyph.rawValue
+            print("\(second)s  icon \(glyph)  \(status.state.rawValue) \(status.percent)% \(text(status.adapterWatts)) W adapter\(reading.isChanging ? ", changing" : "")  \(sensors.sensorLine())  ->  \(tracker.kind?.rawValue ?? "?"): \(shown)")
             fflush(stdout)
             Thread.sleep(forTimeInterval: 1)
         }

@@ -28,6 +28,9 @@ final class PowerMeter: NSObject {
     private(set) var snapshot: PowerSnapshot?
     /// What each viewer gets told: the latest numbers, or nil when there aren't any to be had.
     private var viewers: [Viewer: @MainActor (PowerSnapshot?) -> Void] = [:]
+    /// Gets every reading: what the sensors say, the battery's record, and whether macOS says it's
+    /// charging.
+    var onReading: (@MainActor (PowerReading, BatteryDetails, Bool) -> Void)?
     private let energy: EnergyMonitor
     private let demo: PowerDemo?
 
@@ -162,6 +165,7 @@ final class PowerMeter: NSObject {
 
     private func finish(_ status: PowerStatus, _ reading: PowerReading, _ details: BatteryDetails) {
         isReading = false
+        onReading?(reading, details, status.state == .charging)
         let now = ProcessInfo.processInfo.systemUptime
         if let lastReading, now - lastReading > 5 { tracker.reset() }
         cable.note(pluggedIn: reading.pluggedIn, at: now)

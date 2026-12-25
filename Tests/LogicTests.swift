@@ -235,6 +235,87 @@ func testPluggingIn() {
 
 // MARK: - Words
 
+/// Bolt or plug: the battery's gauge decides, not macOS's flag.
+func testChargeWatch() {
+    var watch = ChargeWatch()
+    watch.startsAt = FlowTracker.restingWatts(capacity: 36.6)
+    expect(watch.isCharging == nil && !watch.isUnsure, "starts empty")
+    var time = 0.0
+    func note(_ watts: Double?, flag: Bool, seconds: Int = 1, every: Double = 1) {
+        for _ in 0..<seconds {
+            watch.note(flag: flag, watts: watts, at: time)
+            time += every
+        }
+    }
+
+    // After plugging in, macOS takes a minute to notice what the gauge shows within seconds.
+    // Measured on a MacBook with a small charger.
+    let ramp = [-2.98, -3.51, -3.14, -1.09, 0.03, 0.54, 1.24, 1.70, 2.08, 2.45, 2.71, 3.11, 3.28, 3.10, 2.73, 3.47, 0.19, 2.88, 3.04, 3.14]
+    for (second, watts) in ramp.enumerated() {
+        note(watts, flag: false)
+        equal(watch.isCharging, second >= 8)
+    }
+
+    // At the charge limit the battery takes power for a while longer. That's charging.
+    note(5.6, flag: true, seconds: 600)
+    equal(watch.isCharging, true)
+    note(5.6, flag: false, seconds: 600)
+    equal(watch.isCharging, true)
+
+    // A busy moment on a small charger doesn't change the icon, and neither does one after the other.
+    note(-3.6, flag: true, seconds: 15)
+    equal(watch.isCharging, true)
+    equal(watch.isUnsure, true)
+    note(4.9, flag: true)
+    equal(watch.isUnsure, false)
+    for second in 0..<300 {
+        note(second / 10 % 2 == 0 ? -4 : 3, flag: true)
+        equal(watch.isCharging, true)
+    }
+
+    // Once the battery is done it's a plug, whatever macOS still says, and it stays one.
+    note(0.02, flag: true, seconds: 20)
+    equal(watch.isCharging, true)
+    note(0.02, flag: true)
+    equal(watch.isCharging, false)
+    for watts in [0, 0.2, -0.3, 0.4, -0.4, 0.1, -0.2, 0.43] {
+        note(watts, flag: true, seconds: 5)
+        equal(watch.isCharging, false)
+    }
+    note(3, flag: false, seconds: 2)
+    note(0, flag: false)
+    equal(watch.isCharging, false)
+
+    // Calm times get a look every 30 seconds, and every 2 once something is new.
+    note(0, flag: false, seconds: 10, every: 30)
+    note(4, flag: false, seconds: 3, every: 2)
+    equal(watch.isCharging, true)
+    note(5, flag: true, seconds: 10, every: 30)
+    note(-6, flag: true, seconds: 10, every: 2)
+    equal(watch.isCharging, true)
+    note(-6, flag: true, seconds: 2, every: 2)
+    equal(watch.isCharging, false)
+
+    // Plugging in again starts fresh. The first look can land on a busy moment.
+    watch.unplug()
+    expect(watch.isCharging == nil && !watch.isUnsure, "unplugged")
+    note(-3, flag: true)
+    equal(watch.isCharging, true)
+    equal(watch.isUnsure, true)
+    watch.unplug()
+    note(5, flag: false)
+    equal(watch.isCharging, true)
+
+    // Without a gauge, or with one that only ever says zero, macOS decides.
+    for watts in [nil, 0.0] {
+        watch = ChargeWatch()
+        for flag in [true, false, true] {
+            note(watts, flag: flag, seconds: 60)
+            equal(watch.isCharging, flag)
+        }
+    }
+}
+
 func testWords() {
     var facts = PowerWords.Facts(kind: .charging, pluggedIn: true, percent: 62, limit: 85, battery: 18.4, charger: 27.4, chargerRating: 30, capacity: 36.5)
     equal(PowerWords.detail(facts), "25 min to your 85% limit at this pace")
@@ -406,7 +487,7 @@ func testLayout() {
 @main
 struct Tests {
     static func main() {
-        testSensorValues(); testFlow(); testTracker(); testPluggingIn(); testGauges(); testWords(); testBatteryDetails(); testMaximumCapacity(); testOwners(); testAppEnergy(); testLayout()
+        testSensorValues(); testFlow(); testTracker(); testPluggingIn(); testChargeWatch(); testGauges(); testWords(); testBatteryDetails(); testMaximumCapacity(); testOwners(); testAppEnergy(); testLayout()
         print(failures.isEmpty ? "All \(checks) checks passed." : "\(failures.count) of \(checks) checks failed:\n" + failures.joined(separator: "\n"))
         exit(failures.isEmpty ? 0 : 1)
     }

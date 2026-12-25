@@ -55,8 +55,12 @@ enum BatteryMenu {
             return ["Power Source: Battery"]
         case .charging:
             var lines = ["Power Source: Power Adapter"]
-            if limit < 100 && status.percent < limit {
+            // At the limit it often takes power for a while longer. Past it, macOS is filling the
+            // battery up, like after its own "Charge to Full Now".
+            if limit < 100 && status.percent <= limit {
                 lines.append("Charging to \(limit)% Limit")
+            } else if status.percent >= 100 {
+                lines.append("Finishing Charge")
             } else if let minutes = status.minutesToFull {
                 lines.append(minutes > 600 ? "More than 10 hours until fully charged" : "\(duration(minutes)) until fully charged")
             }
@@ -183,6 +187,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         monitor = PowerMonitor()
         monitor.onChange = { [weak self] status in self?.statusChanged(status) }
+        meter.onReading = { [weak self] reading, details, isFlagged in
+            self?.monitor.add(reading, details, isFlagged: isFlagged)
+        }
         monitor.start()
 
         NotificationCenter.default.addObserver(
